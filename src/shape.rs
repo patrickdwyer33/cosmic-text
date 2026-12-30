@@ -107,6 +107,9 @@ impl Direction {
 
 const NUM_SHAPE_PLANS: usize = 6;
 
+/// How many visual lines keep their allocations from one layout to the next.
+const MAX_CACHED_VISUAL_LINES: usize = 64;
+
 /// A set of buffers containing allocations for shaped text.
 #[derive(Default)]
 pub struct ShapeBuffer {
@@ -2596,10 +2599,14 @@ impl ShapeLine {
         let mut visual_lines = mem::take(&mut scratch.visual_lines);
         let mut cached_visual_lines = mem::take(&mut scratch.cached_visual_lines);
         cached_visual_lines.clear();
-        cached_visual_lines.extend(visual_lines.drain(..).map(|mut l| {
-            l.clear();
-            l
-        }));
+        // Every cached line is moved here on each layout, so only as many are
+        // kept as most paragraphs need.
+        cached_visual_lines.extend(visual_lines.drain(..).take(MAX_CACHED_VISUAL_LINES).map(
+            |mut l| {
+                l.clear();
+                l
+            },
+        ));
 
         // Cache glyph sets in reverse order so they will ideally be reused in exactly the same lines.
         let mut cached_glyph_sets = mem::take(&mut scratch.glyph_sets);
@@ -3451,5 +3458,55 @@ impl ShapeLine {
         scratch.visual_lines.append(&mut cached_visual_lines);
         scratch.cached_visual_lines = cached_visual_lines;
         scratch.glyph_sets = cached_glyph_sets;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long paragraph makes no later layout more expensive.
+    #[test]
+    fn few_visual_lines_are_kept_after_a_long_paragraph() {
+        let mut font_system =
+            FontSystem::new_with_locale_and_db("en-US".into(), fontdb::Database::new());
+        let font = std::fs::read("fonts/FiraMono-Medium.ttf").unwrap();
+        font_system.db_mut().load_font_data(font);
+        let attrs = AttrsList::new(&Attrs::new().family(Family::Name("Fira Mono")));
+
+        let mut lay_out = |text: &str| {
+            let line = ShapeLine::new(
+                &mut font_system,
+                text,
+                &attrs,
+                Shaping::Advanced,
+                8,
+                Direction::Auto,
+            );
+            let mut lines = Vec::new();
+            line.layout_to_buffer(
+                &mut font_system.shape_buffer,
+                16.0,
+                Some(100.0),
+                Wrap::Word,
+                Ellipsize::None,
+                None,
+                &mut lines,
+                None,
+                Hinting::Disabled,
+            );
+            let buffer = &font_system.shape_buffer;
+            (
+                lines.len(),
+                buffer.visual_lines.len() + buffer.cached_visual_lines.len(),
+            )
+        };
+
+        let (long, _) = lay_out(&"some words ".repeat(2_000));
+        assert!(long > 10 * MAX_CACHED_VISUAL_LINES);
+        let (short, kept) = lay_out("a word");
+        assert_eq!(short, 1);
+        assert!(kept <= MAX_CACHED_VISUAL_LINES + 1, "{kept} lines are kept");
+        assert_eq!(lay_out("a word"), (1, kept));
     }
 }
